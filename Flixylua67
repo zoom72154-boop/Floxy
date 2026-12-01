@@ -1,0 +1,807 @@
+--// FLOXY TIMEBOMB DUEL v3 //--
+-- Hacker intro -> language (EN / AR / FR) -> draggable GUI with  X  and  -
+-- "-" hides the GUI but keeps a floating FLOXY ball. Tap the ball to show/hide.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+local CoreGui = game:GetService("CoreGui")
+
+local LP = Players.LocalPlayer
+
+local YELLOW = Color3.fromRGB(255, 221, 0)
+local BLACK = Color3.fromRGB(10, 10, 10)
+local DARK = Color3.fromRGB(26, 26, 26)
+local RED = Color3.fromRGB(255, 40, 40)
+
+-- change this if the game's bomb is named differently
+local BOMB_KEYWORD = "bomb"
+
+---------------------------------------------------------------- ROOT
+local function getParent()
+	local ok, ui = pcall(function() return gethui and gethui() end)
+	if ok and ui then return ui end
+	if pcall(function() return CoreGui.Name end) then return CoreGui end
+	return LP:WaitForChild("PlayerGui")
+end
+
+pcall(function()
+	local old = getParent():FindFirstChild("FloxyTimebomb")
+	if old then old:Destroy() end
+end)
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "FloxyTimebomb"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = getParent()
+
+local function new(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do o[k] = v end
+	o.Parent = parent
+	return o
+end
+local function corner(o, r) new("UICorner", {CornerRadius = UDim.new(0, r or 8)}, o) end
+local function stroke(o, t, c)
+	return new("UIStroke", {Color = c or YELLOW, Thickness = t or 1.5}, o)
+end
+
+---------------------------------------------------------------- STATE
+local state = {follow = false, fps = false, rejoin = false, auto = false}
+local connections = {}
+local alive = true
+
+---------------------------------------------------------------- BOMB / TARGET
+local function hasBomb()
+	local char = LP.Character
+	if not char then return false end
+	if char:GetAttribute("HasBomb") == true then return true end
+	for _, v in ipairs(char:GetDescendants()) do
+		if v.Name:lower():find(BOMB_KEYWORD) then return true end
+	end
+	return false
+end
+
+local function nearestTarget()
+	local root = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+	if not root then return end
+	local best, bestDist, bestPlayer
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LP and p.Character then
+			local hum = p.Character:FindFirstChildOfClass("Humanoid")
+			local r = p.Character:FindFirstChild("HumanoidRootPart")
+			if hum and r and hum.Health > 0 then
+				local d = (r.Position - root.Position).Magnitude
+				if not bestDist or d < bestDist then
+					best, bestDist, bestPlayer = r, d, p
+				end
+			end
+		end
+	end
+	return best, bestPlayer
+end
+
+-- target mark (red highlight + red label above head)
+local markHL, markBB, markedChar
+local onTargetChanged = function() end
+
+local function clearMark()
+	if markHL then markHL:Destroy() markHL = nil end
+	if markBB then markBB:Destroy() markBB = nil end
+	markedChar = nil
+end
+
+local function setMark(plr)
+	if not plr or not plr.Character then clearMark() return end
+	if markedChar == plr.Character then return end
+	clearMark()
+	markedChar = plr.Character
+	markHL = new("Highlight", {
+		FillColor = RED, OutlineColor = Color3.new(1, 1, 1),
+		FillTransparency = 0.35, OutlineTransparency = 0,
+		DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
+	}, plr.Character)
+	local head = plr.Character:FindFirstChild("Head") or plr.Character:FindFirstChild("HumanoidRootPart")
+	if head then
+		markBB = new("BillboardGui", {
+			Size = UDim2.fromOffset(140, 36), StudsOffset = Vector3.new(0, 3, 0),
+			AlwaysOnTop = true, Adornee = head,
+		}, plr.Character)
+		new("TextLabel", {
+			Size = UDim2.fromScale(1, 1), BackgroundColor3 = RED, BorderSizePixel = 0,
+			Text = "TARGET: " .. plr.DisplayName, TextColor3 = Color3.new(1, 1, 1),
+			Font = Enum.Font.GothamBold, TextSize = 14,
+		}, markBB)
+	end
+end
+
+local followConn
+local lastCheck, target, targetPlayer = 0, nil, nil
+
+local function setFollow(on)
+	state.follow = on
+	if followConn then followConn:Disconnect() followConn = nil end
+	if not on then
+		target, targetPlayer = nil, nil
+		clearMark()
+		onTargetChanged(nil)
+		return
+	end
+	followConn = RunService.Heartbeat:Connect(function()
+		local char = LP.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if not (hum and root) then return end
+		if state.auto then return end
+		if os.clock() - lastCheck > 0.1 then
+			lastCheck = os.clock()
+			if hasBomb() then
+				target, targetPlayer = nearestTarget()
+				if targetPlayer then setMark(targetPlayer) end
+				onTargetChanged(targetPlayer)
+			else
+				if target then hum:MoveTo(root.Position) end
+				target, targetPlayer = nil, nil
+				clearMark()
+				onTargetChanged(nil)
+			end
+		end
+		if target and target.Parent then hum:MoveTo(target.Position) end
+	end)
+end
+
+---------------------------------------------------------------- AUTO PLAY (PRO)
+-- Holding the bomb  -> hunts the nearest player (leads their movement, jumps to lunge).
+-- Someone else has it -> runs away: scans 16 directions, avoids edges/voids,
+--                        strafes left/right to juke, hops walls and slides along them.
+local AP = {
+	dir = Vector3.zero, jukeSign = 1, jukeUntil = 0, lastJump = 0,
+	lastSteer = 0, lastScan = 0, threat = nil, chase = nil,
+	chasePlr = nil, holderPlr = nil, iHave = false, lastTarget = nil,
+}
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function flat(v) return Vector3.new(v.X, 0, v.Z) end
+
+local function playerHasBomb(p)
+	local char = p.Character
+	if not char then return false end
+	if char:GetAttribute("HasBomb") == true then return true end
+	for _, v in ipairs(char:GetDescendants()) do
+		if v.Name:lower():find(BOMB_KEYWORD) then return true end
+	end
+	return false
+end
+
+local function rayDist(origin, dir, maxD)
+	local r = workspace:Raycast(origin, dir * maxD, rayParams)
+	if r then return r.Distance, r end
+	return maxD, nil
+end
+
+local function groundAt(pos, dir, dist)
+	return workspace:Raycast(pos + dir * dist + Vector3.new(0, 2, 0), Vector3.new(0, -30, 0), rayParams) ~= nil
+end
+
+local function doJump(hum, now, gap)
+	if now - AP.lastJump > gap then
+		AP.lastJump = now
+		hum.Jump = true
+	end
+end
+
+local function scan(now)
+	AP.lastScan = now
+	local list = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p.Character then table.insert(list, p.Character) end
+	end
+	rayParams.FilterDescendantsInstances = list
+	AP.threat, AP.holderPlr, AP.chase, AP.chasePlr = nil, nil, nil, nil
+	AP.iHave = hasBomb()
+	local myRoot = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+	if not myRoot then return end
+	local nd, hd
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LP and p.Character then
+			local h = p.Character:FindFirstChildOfClass("Humanoid")
+			local r = p.Character:FindFirstChild("HumanoidRootPart")
+			if h and r and h.Health > 0 then
+				local d = (r.Position - myRoot.Position).Magnitude
+				if not nd or d < nd then nd = d AP.chase = r AP.chasePlr = p end
+				if playerHasBomb(p) and (not hd or d < hd) then
+					hd = d AP.threat = r AP.holderPlr = p
+				end
+			end
+		end
+	end
+end
+
+local function steerAway(root, threat, dist, now)
+	local tp = flat(threat.Position) + flat(threat.AssemblyLinearVelocity) * 0.3
+	local away = flat(root.Position) - tp
+	if away.Magnitude < 0.1 then
+		away = Vector3.new(math.random() - 0.5, 0, math.random() - 0.5)
+	end
+	away = away.Unit
+	if now > AP.jukeUntil then
+		AP.jukeSign = -AP.jukeSign
+		AP.jukeUntil = now + 0.25 + math.random() * 0.35
+	end
+	local perp = Vector3.new(-away.Z, 0, away.X)
+	local best, bestScore = away, -math.huge
+	local origin = root.Position
+	for i = 0, 15 do
+		local a = i * math.pi / 8
+		local d = Vector3.new(math.cos(a), 0, math.sin(a))
+		local cd = rayDist(origin, d, 30)
+		local s = away:Dot(d) * 3 + (cd / 30) * 2 + AP.dir:Dot(d) * 0.6
+		if not groundAt(origin, d, 6) then s = s - 8 end   -- never run off edges
+		if cd < 3 then s = s - 1.5 end
+		if dist < 22 then s = s + AP.jukeSign * perp:Dot(d) * 1.2 end -- juke
+		if s > bestScore then best, bestScore = d, s end
+	end
+	return best
+end
+
+local autoOn = false
+local function setAuto(on)
+	state.auto = on
+	if autoOn then
+		autoOn = false
+		pcall(function() RunService:UnbindFromRenderStep("FloxyAutoPlay") end)
+	end
+	local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+	if not on then
+		if hum then hum:Move(Vector3.zero, false) end
+		AP.lastTarget = nil
+		clearMark()
+		onTargetChanged(nil)
+		return
+	end
+	autoOn = true
+	RunService:BindToRenderStep("FloxyAutoPlay", Enum.RenderPriority.Last.Value, function()
+		local char = LP.Character
+		local h = char and char:FindFirstChildOfClass("Humanoid")
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if not (h and root) or h.Health <= 0 then return end
+		local now = os.clock()
+		if now - AP.lastScan > 0.2 then scan(now) end
+
+		-- HOLDING THE BOMB: hunt the nearest player
+		if AP.iHave then
+			local tr = AP.chase
+			if not (tr and tr.Parent) then h:Move(Vector3.zero, false) return end
+			local to = flat(tr.Position - root.Position)
+			local dist = to.Magnitude
+			local lead = math.clamp(dist / 20, 0, 0.5)
+			local aim = flat(tr.Position) + flat(tr.AssemblyLinearVelocity) * lead
+			local dir = aim - flat(root.Position)
+			if dir.Magnitude < 0.5 then dir = to end
+			if dir.Magnitude < 0.1 then return end
+			dir = dir.Unit
+			if rayDist(root.Position, dir, 4) < 4 then doJump(h, now, 0.3) end
+			if dist < 9 then doJump(h, now, 0.6) end
+			h:Move(dir, false)
+			if AP.lastTarget ~= AP.chasePlr then
+				AP.lastTarget = AP.chasePlr
+				setMark(AP.chasePlr)
+				onTargetChanged(AP.chasePlr)
+			end
+			return
+		end
+
+		-- SOMEONE ELSE HAS IT: run, juke, wall-hop
+		if AP.lastTarget ~= nil then
+			AP.lastTarget = nil
+			clearMark()
+			onTargetChanged(nil)
+		end
+		local th = AP.threat or AP.chase
+		if not (th and th.Parent) then h:Move(Vector3.zero, false) return end
+		local dist = flat(th.Position - root.Position).Magnitude
+		if dist > 50 or (not AP.threat and dist > 20) then
+			h:Move(Vector3.zero, false)
+			return
+		end
+		if now - AP.lastSteer > 0.08 then
+			AP.lastSteer = now
+			AP.dir = steerAway(root, th, dist, now)
+		end
+		local dir = AP.dir
+		local _, hit = rayDist(root.Position, dir, 4)
+		if hit then -- wall: slide along it and hop
+			local n = flat(hit.Normal)
+			if n.Magnitude > 0.1 then
+				n = n.Unit
+				local tan = dir - n * dir:Dot(n)
+				if tan.Magnitude > 0.2 then dir = tan.Unit end
+			end
+			if dist < 30 then doJump(h, now, 0.35) end
+		end
+		if dist < 10 then doJump(h, now, 0.7) end -- dodge hop
+		h:Move(dir, false)
+	end)
+end
+
+---------------------------------------------------------------- FPS BOOST
+local function applyFpsBoost()
+	pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+	pcall(function() setfpscap(999) end)
+	pcall(function()
+		Lighting.GlobalShadows = false
+		Lighting.FogEnd = 9e9
+	end)
+	for _, v in ipairs(Lighting:GetChildren()) do
+		if v:IsA("PostEffect") or v:IsA("Atmosphere") then
+			pcall(function() v.Enabled = false end)
+		end
+	end
+	for _, v in ipairs(workspace:GetDescendants()) do
+		pcall(function()
+			if v:IsA("BasePart") then
+				v.Material = Enum.Material.SmoothPlastic
+				v.CastShadow = false
+			elseif v:IsA("Decal") or v:IsA("Texture") then
+				v.Transparency = 1
+			elseif v:IsA("ParticleEmitter") or v:IsA("Trail") or v:IsA("Smoke")
+				or v:IsA("Fire") or v:IsA("Sparkles") then
+				v.Enabled = false
+			end
+		end)
+	end
+end
+
+---------------------------------------------------------------- SERVER REJOINER
+-- Modes: same server / random server / emptiest server / fullest server
+-- (Roblox does NOT expose which device players use, so choosing a server by
+-- platform (mobile / PC / console) is not possible. These modes are real.)
+local MODES = {"same", "random", "least", "most"}
+local modeIndex = 2
+local rejoining = false
+
+local function httpGet(url)
+	local ok, res = pcall(function() return game:HttpGet(url) end)
+	if ok and res then return res end
+	local req = (syn and syn.request) or http_request or request
+	if req then
+		local ok2, r = pcall(req, {Url = url, Method = "GET"})
+		if ok2 and r and r.Body then return r.Body end
+	end
+end
+
+local function getServers()
+	local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100")
+		:format(game.PlaceId)
+	local body = httpGet(url)
+	if not body then return {} end
+	local ok, data = pcall(HttpService.JSONDecode, HttpService, body)
+	if not ok or not data or not data.data then return {} end
+	local list = {}
+	for _, s in ipairs(data.data) do
+		if s.id ~= game.JobId and s.playing and s.maxPlayers and s.playing < s.maxPlayers then
+			table.insert(list, s)
+		end
+	end
+	return list
+end
+
+local function rejoinNow()
+	if rejoining then return end
+	rejoining = true
+	task.spawn(function()
+		task.wait(1)
+		local mode = MODES[modeIndex]
+		if mode == "same" then
+			pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LP) end)
+		else
+			local servers = getServers()
+			local pick
+			if #servers > 0 then
+				if mode == "random" then
+					pick = servers[math.random(1, #servers)]
+				else
+					table.sort(servers, function(a, b)
+						if mode == "least" then return a.playing < b.playing end
+						return a.playing > b.playing
+					end)
+					pick = servers[1]
+				end
+			end
+			if pick then
+				pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, pick.id, LP) end)
+			else
+				pcall(function() TeleportService:Teleport(game.PlaceId, LP) end)
+			end
+		end
+		task.wait(8)
+		rejoining = false
+	end)
+end
+
+table.insert(connections, GuiService.ErrorMessageChanged:Connect(function()
+	if state.rejoin then rejoinNow() end
+end))
+pcall(function()
+	table.insert(connections, CoreGui.RobloxPromptGui.promptOverlay.ChildAdded:Connect(function(c)
+		if state.rejoin and c.Name == "ErrorPrompt" then rejoinNow() end
+	end))
+end)
+
+---------------------------------------------------------------- TEXT
+local T = {
+	en = {
+		auto = "Auto Play (PRO)", follow = "Auto Follow (bomb only)", fps = "FPS Boost", rejoin = "Server Rejoiner",
+		on = "ON", off = "OFF", rejoinNow = "Rejoin Now",
+		bomb = "Bomb: YES", nobomb = "Bomb: NO", target = "Target: ", none = "none",
+		mode = "Server: ",
+		modes = {same = "Same server", random = "Random server", least = "Fewest players", most = "Most players"},
+		drag = "drag the top bar to move",
+	},
+	ar = {
+		auto = "لعب تلقائي (محترف)", follow = "تتبع تلقائي (عند حمل القنبلة)", fps = "رفع الفريمات", rejoin = "معيد الدخول للسيرفر",
+		on = "تشغيل", off = "إيقاف", rejoinNow = "أعد الدخول الآن",
+		bomb = "القنبلة: معك", nobomb = "القنبلة: لا", target = "الهدف: ", none = "لا يوجد",
+		mode = "السيرفر: ",
+		modes = {same = "نفس السيرفر", random = "سيرفر عشوائي", least = "أقل لاعبين", most = "أكثر لاعبين"},
+		drag = "اسحب الشريط العلوي للتحريك",
+	},
+	fr = {
+		auto = "Jeu auto (PRO)", follow = "Suivi auto (bombe seulement)", fps = "Boost FPS", rejoin = "Reconnexion serveur",
+		on = "ON", off = "OFF", rejoinNow = "Rejoindre maintenant",
+		bomb = "Bombe : OUI", nobomb = "Bombe : NON", target = "Cible : ", none = "aucune",
+		mode = "Serveur : ",
+		modes = {same = "Même serveur", random = "Serveur aléatoire", least = "Moins de joueurs", most = "Plus de joueurs"},
+		drag = "glisser la barre du haut",
+	},
+}
+
+---------------------------------------------------------------- DRAG HELPER
+-- handle drags `target`. onClick fires only if the pointer barely moved.
+local function makeDraggable(handle, target, onClick)
+	local dragging, startInput, dragStart, startPos, moved
+	handle.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1
+			or i.UserInputType == Enum.UserInputType.Touch then
+			dragging, moved = true, 0
+			dragStart, startPos, startInput = i.Position, target.Position, i
+		end
+	end)
+	UIS.InputChanged:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement
+			or i == startInput) then
+			local d = i.Position - dragStart
+			moved = math.max(moved, d.Magnitude)
+			target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+				startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+	UIS.InputEnded:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseButton1 or i == startInput) then
+			dragging = false
+			if onClick and moved < 8 then onClick() end
+		end
+	end)
+end
+
+---------------------------------------------------------------- MAIN GUI
+local function buildMain(lang)
+	local L = T[lang]
+	local W, H = 310, 470
+
+	-- floating FLOXY ball (always there once GUI is built)
+	local ball = new("TextButton", {
+		Name = "Ball", Size = UDim2.fromOffset(60, 60), Position = UDim2.new(0, 16, 0.5, -30),
+		BackgroundColor3 = YELLOW, Text = "FLOXY", TextColor3 = BLACK,
+		Font = Enum.Font.GothamBlack, TextSize = 13, AutoButtonColor = false,
+		ZIndex = 50, Active = true,
+	}, gui)
+	corner(ball, 30)
+	stroke(ball, 3, BLACK)
+	new("UIStroke", {Color = YELLOW, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, ball)
+
+	local main = new("Frame", {
+		Name = "Main", Size = UDim2.fromOffset(W, H),
+		Position = UDim2.new(0.5, -W / 2, 0.5, -H / 2),
+		BackgroundColor3 = BLACK, BorderSizePixel = 0, Active = true, ZIndex = 5,
+	}, gui)
+	corner(main, 12)
+	local mainStroke = stroke(main, 2)
+
+	-- title bar
+	local bar = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 44), BackgroundColor3 = YELLOW,
+		BorderSizePixel = 0, Active = true, ZIndex = 6,
+	}, main)
+	corner(bar, 12)
+	new("Frame", {
+		Size = UDim2.new(1, 0, 0, 12), Position = UDim2.new(0, 0, 1, -12),
+		BackgroundColor3 = YELLOW, BorderSizePixel = 0, ZIndex = 6,
+	}, bar)
+
+	local titleLbl = new("TextLabel", {
+		Size = UDim2.new(1, -84, 1, 0), Position = UDim2.new(0, 10, 0, 0),
+		BackgroundTransparency = 1, Text = "FLOXY TIMEBOMB DUEL",
+		TextColor3 = BLACK, Font = Enum.Font.GothamBlack, TextSize = 15,
+		TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 7,
+	}, bar)
+
+	local function barBtn(txt, xOff)
+		local b = new("TextButton", {
+			Size = UDim2.fromOffset(30, 30), Position = UDim2.new(1, xOff, 0.5, -15),
+			BackgroundColor3 = BLACK, Text = txt, TextColor3 = YELLOW,
+			Font = Enum.Font.GothamBlack, TextSize = 20, AutoButtonColor = false, ZIndex = 8,
+		}, bar)
+		corner(b, 6)
+		return b
+	end
+	local minBtn = barBtn("-", -72)
+	local closeBtn = barBtn("X", -38)
+
+	-- bomb + target status
+	local status = new("TextLabel", {
+		Size = UDim2.new(1, -24, 0, 26), Position = UDim2.new(0, 12, 0, 54),
+		BackgroundColor3 = DARK, Text = L.nobomb, TextColor3 = YELLOW,
+		Font = Enum.Font.GothamBold, TextSize = 14, BorderSizePixel = 0, ZIndex = 6,
+	}, main)
+	corner(status, 6)
+
+	local targetLbl = new("TextLabel", {
+		Size = UDim2.new(1, -24, 0, 26), Position = UDim2.new(0, 12, 0, 84),
+		BackgroundColor3 = DARK, Text = L.target .. L.none, TextColor3 = Color3.new(1, 1, 1),
+		Font = Enum.Font.GothamBold, TextSize = 14, BorderSizePixel = 0, ZIndex = 6,
+	}, main)
+	corner(targetLbl, 6)
+
+	-- turn GUI red while following someone
+	onTargetChanged = function(plr)
+		if not main.Parent then return end
+		if plr then
+			bar.BackgroundColor3 = RED
+			titleLbl.TextColor3 = Color3.new(1, 1, 1)
+			mainStroke.Color = RED
+			targetLbl.BackgroundColor3 = RED
+			targetLbl.Text = L.target .. plr.DisplayName
+			ball.BackgroundColor3 = RED
+			ball.TextColor3 = Color3.new(1, 1, 1)
+		else
+			bar.BackgroundColor3 = YELLOW
+			titleLbl.TextColor3 = BLACK
+			mainStroke.Color = YELLOW
+			targetLbl.BackgroundColor3 = DARK
+			targetLbl.Text = L.target .. L.none
+			ball.BackgroundColor3 = YELLOW
+			ball.TextColor3 = BLACK
+		end
+	end
+
+	task.spawn(function()
+		while alive and main.Parent do
+			local b = hasBomb()
+			status.Text = b and L.bomb or L.nobomb
+			status.BackgroundColor3 = b and Color3.fromRGB(80, 20, 20) or DARK
+			task.wait(0.2)
+		end
+	end)
+
+	-- toggle rows
+	local function row(y, label, key, callback)
+		local f = new("Frame", {
+			Size = UDim2.new(1, -24, 0, 44), Position = UDim2.new(0, 12, 0, y),
+			BackgroundColor3 = DARK, BorderSizePixel = 0, ZIndex = 6,
+		}, main)
+		corner(f, 8)
+		new("TextLabel", {
+			Size = UDim2.new(1, -90, 1, 0), Position = UDim2.new(0, 10, 0, 0),
+			BackgroundTransparency = 1, Text = label, TextColor3 = Color3.new(1, 1, 1),
+			Font = Enum.Font.GothamBold, TextSize = 13, TextWrapped = true, ZIndex = 7,
+			TextXAlignment = lang == "ar" and Enum.TextXAlignment.Right or Enum.TextXAlignment.Left,
+		}, f)
+		local btn = new("TextButton", {
+			Size = UDim2.fromOffset(66, 28), Position = UDim2.new(1, -76, 0.5, -14),
+			BackgroundColor3 = BLACK, Text = L.off, TextColor3 = YELLOW,
+			Font = Enum.Font.GothamBold, TextSize = 14, AutoButtonColor = false, ZIndex = 7,
+		}, f)
+		corner(btn, 6)
+		stroke(btn, 1.5)
+		btn.MouseButton1Click:Connect(function()
+			local on = not state[key]
+			state[key] = on
+			btn.Text = on and L.on or L.off
+			btn.BackgroundColor3 = on and YELLOW or BLACK
+			btn.TextColor3 = on and BLACK or YELLOW
+			callback(on)
+		end)
+	end
+
+	row(120, L.auto, "auto", setAuto)
+	row(172, L.follow, "follow", setFollow)
+	row(224, L.fps, "fps", function(on) if on then applyFpsBoost() end end)
+	row(276, L.rejoin, "rejoin", function() end)
+
+	-- server mode selector (tap to cycle)
+	local modeBtn = new("TextButton", {
+		Size = UDim2.new(1, -24, 0, 36), Position = UDim2.new(0, 12, 0, 332),
+		BackgroundColor3 = DARK, TextColor3 = YELLOW, Font = Enum.Font.GothamBold,
+		TextSize = 13, AutoButtonColor = false, ZIndex = 6,
+		Text = L.mode .. L.modes[MODES[modeIndex]],
+	}, main)
+	corner(modeBtn, 8)
+	stroke(modeBtn, 1.5)
+	modeBtn.MouseButton1Click:Connect(function()
+		modeIndex = modeIndex % #MODES + 1
+		modeBtn.Text = L.mode .. L.modes[MODES[modeIndex]]
+	end)
+
+	local rj = new("TextButton", {
+		Size = UDim2.new(1, -24, 0, 38), Position = UDim2.new(0, 12, 0, 376),
+		BackgroundColor3 = YELLOW, Text = L.rejoinNow, TextColor3 = BLACK,
+		Font = Enum.Font.GothamBlack, TextSize = 15, ZIndex = 6,
+	}, main)
+	corner(rj, 8)
+	rj.MouseButton1Click:Connect(function()
+		rejoining = false
+		rejoinNow()
+	end)
+
+	new("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 30), Position = UDim2.new(0, 0, 1, -34),
+		BackgroundTransparency = 1, Text = L.drag .. "  |  floxy v3",
+		TextColor3 = Color3.fromRGB(150, 135, 0), Font = Enum.Font.Gotham,
+		TextSize = 11, ZIndex = 6,
+	}, main)
+
+	-- dragging
+	makeDraggable(bar, main)
+	makeDraggable(ball, ball, function() main.Visible = not main.Visible end)
+
+	-- "-" hides GUI (ball stays), "X" exits the script completely
+	minBtn.MouseButton1Click:Connect(function() main.Visible = false end)
+	closeBtn.MouseButton1Click:Connect(function()
+		alive = false
+		setAuto(false)
+		setFollow(false)
+		clearMark()
+		for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+		state.rejoin = false
+		gui:Destroy()
+	end)
+
+	-- pop in
+	main.Size = UDim2.fromOffset(0, 0)
+	main.Position = UDim2.new(0.5, 0, 0.5, 0)
+	TweenService:Create(main, TweenInfo.new(0.35, Enum.EasingStyle.Back),
+		{Size = UDim2.fromOffset(W, H), Position = UDim2.new(0.5, -W / 2, 0.5, -H / 2)}):Play()
+end
+
+---------------------------------------------------------------- LANGUAGE SCREEN
+local function languageScreen()
+	local bg = new("Frame", {
+		Size = UDim2.fromScale(1, 1), BackgroundColor3 = BLACK, BorderSizePixel = 0,
+	}, gui)
+	local box = new("Frame", {
+		Size = UDim2.fromOffset(330, 310), Position = UDim2.new(0.5, -165, 0.5, -155),
+		BackgroundColor3 = DARK, BorderSizePixel = 0,
+	}, bg)
+	corner(box, 12)
+	stroke(box, 2)
+
+	new("TextLabel", {
+		Size = UDim2.new(1, -20, 0, 64), Position = UDim2.new(0, 10, 0, 0),
+		BackgroundTransparency = 1, Text = "What language do you want?",
+		TextColor3 = YELLOW, Font = Enum.Font.GothamBlack, TextSize = 22, TextWrapped = true,
+	}, box)
+
+	local opts = {
+		{"1  -  English", "en"},
+		{"2  -  العربية (Arabic)", "ar"},
+		{"3  -  Français (French)", "fr"},
+	}
+	for i, o in ipairs(opts) do
+		local b = new("TextButton", {
+			Size = UDim2.new(1, -40, 0, 52), Position = UDim2.new(0, 20, 0, 74 + (i - 1) * 70),
+			BackgroundColor3 = BLACK, Text = o[1], TextColor3 = YELLOW,
+			Font = Enum.Font.GothamBold, TextSize = 18, AutoButtonColor = false,
+		}, box)
+		corner(b, 8)
+		stroke(b, 1.5)
+		b.MouseEnter:Connect(function() b.BackgroundColor3 = YELLOW b.TextColor3 = BLACK end)
+		b.MouseLeave:Connect(function() b.BackgroundColor3 = BLACK b.TextColor3 = YELLOW end)
+		b.MouseButton1Click:Connect(function()
+			bg:Destroy()
+			buildMain(o[2])
+		end)
+	end
+end
+
+---------------------------------------------------------------- HACKER INTRO (~6s)
+local function intro()
+	local bg = new("Frame", {
+		Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(0, 0, 0),
+		BorderSizePixel = 0, ZIndex = 10,
+	}, gui)
+
+	-- dim falling code (solid dark yellow, behind the terminal)
+	local chars = "01ABCDEF<>/{}[]#$%&"
+	local running = true
+	for c = 1, 20 do
+		task.spawn(function()
+			local lbl = new("TextLabel", {
+				Size = UDim2.new(0, 22, 1, 0), Position = UDim2.new((c - 1) / 20, 0, 0, 0),
+				BackgroundTransparency = 1, TextColor3 = Color3.fromRGB(70, 62, 0),
+				Font = Enum.Font.Code, TextSize = 18,
+				TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 10,
+			}, bg)
+			while running and lbl.Parent do
+				local s = ""
+				for _ = 1, 40 do
+					local n = math.random(1, #chars)
+					s = s .. chars:sub(n, n) .. "\n"
+				end
+				lbl.Text = s
+				task.wait(0.1 + math.random() * 0.1)
+			end
+		end)
+	end
+
+	-- crisp terminal: solid black panel, big bright text
+	local panel = new("Frame", {
+		Size = UDim2.fromOffset(440, 200), Position = UDim2.new(0.5, -220, 0.5, -110),
+		BackgroundColor3 = Color3.new(0, 0, 0), BorderSizePixel = 0, ZIndex = 20,
+	}, bg)
+	stroke(panel, 2)
+
+	local term = new("TextLabel", {
+		Size = UDim2.new(1, -24, 1, -20), Position = UDim2.new(0, 12, 0, 10),
+		BackgroundTransparency = 1, TextColor3 = YELLOW,
+		Font = Enum.Font.Code, TextSize = 20, RichText = false,
+		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+		Text = "", ZIndex = 21,
+	}, panel)
+
+	local lines = {
+		"> FLOXY SYSTEM BOOTING...",
+		"> BYPASSING FIREWALL......OK",
+		"> LOADING TIMEBOMB........OK",
+		"> ACCESS GRANTED",
+	}
+	local shown = ""
+	for _, line in ipairs(lines) do
+		for i = 1, #line do
+			term.Text = shown .. line:sub(1, i) .. "_"
+			task.wait(0.03)
+		end
+		shown = shown .. line .. "\n"
+		term.Text = shown
+		task.wait(0.4)
+	end
+
+	local barBg = new("Frame", {
+		Size = UDim2.fromOffset(440, 16), Position = UDim2.new(0.5, -220, 0.5, 112),
+		BackgroundColor3 = DARK, BorderSizePixel = 0, ZIndex = 20,
+	}, bg)
+	stroke(barBg, 1.5)
+	local fill = new("Frame", {
+		Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = YELLOW, BorderSizePixel = 0, ZIndex = 21,
+	}, barBg)
+	TweenService:Create(fill, TweenInfo.new(2, Enum.EasingStyle.Linear),
+		{Size = UDim2.new(1, 0, 1, 0)}):Play()
+	task.wait(2.2)
+
+	running = false
+	bg:Destroy()
+end
+
+task.spawn(function()
+	intro()
+	languageScreen()
+end)
